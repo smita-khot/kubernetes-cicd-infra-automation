@@ -1,0 +1,15 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+crash.log
+
+# Python
+__pycache__/
+*.pyc
+
+# Misc
+.DS_Store
+.env

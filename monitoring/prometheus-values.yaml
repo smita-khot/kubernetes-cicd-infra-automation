@@ -1,0 +1,90 @@
+# monitoring/prometheus-values.yaml
+#
+# Values file for the kube-prometheus-stack Helm chart. Installed by
+# the pipeline's Monitoring stage:
+#
+#   helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+#   helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+#     --namespace monitoring --create-namespace \
+#     -f monitoring/prometheus-values.yaml
+#
+# This chart bundles Prometheus Operator + Prometheus + Alertmanager +
+# Grafana, which is why one values file covers both "Prometheus" and
+# "Grafana" from the resume bullet — they're the same install.
+
+prometheus:
+  prometheusSpec:
+    # Let Prometheus discover ServiceMonitors from any namespace
+    # (not just the monitoring namespace) — this is what lets
+    # k8s/service.yaml's ServiceMonitor for demo-app get picked up
+    # automatically without extra configuration here.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+
+    retention: 15d
+
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
+
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 20Gi
+
+alertmanager:
+  alertmanagerSpec:
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+
+grafana:
+  enabled: true
+  adminPassword: "" # set via --set grafana.adminPassword=$(GRAFANA_ADMIN_PASSWORD) in the pipeline — never commit a real value here
+
+  persistence:
+    enabled: true
+    size: 5Gi
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+  # Auto-provisions the dashboard in monitoring/grafana-dashboard.json
+  # on chart install instead of needing manual import through the UI.
+  dashboardProviders:
+    dashboardproviders.yaml:
+      apiVersion: 1
+      providers:
+        - name: "demo-app"
+          orgId: 1
+          folder: "Demo App"
+          type: file
+          disableDeletion: false
+          editable: true
+          options:
+            path: /var/lib/grafana/dashboards/demo-app
+
+  dashboardsConfigMaps:
+    demo-app: "grafana-dashboard-demo-app"
+
+  service:
+    type: ClusterIP
+
+  ingress:
+    enabled: false # left disabled by default; enable + set a host once DNS/TLS are decided for the environment

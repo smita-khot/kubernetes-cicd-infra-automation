@@ -1,0 +1,20 @@
+# Copy to terraform.tfvars and adjust — terraform.tfvars is gitignored
+# since real environments may want values that shouldn't be committed
+# (region choices tied to cost/latency decisions, etc.)
+
+project_name = "aksdemo"
+location     = "eastus"
+environment  = "dev"
+
+node_count     = 2
+min_node_count = 2
+max_node_count = 5
+node_vm_size   = "Standard_DS2_v2"
+
+acr_sku = "Standard"
+
+tags = {
+  project    = "kubernetes-cicd-infra-automation"
+  managed_by = "terraform"
+  owner      = "smita-khot"
+}

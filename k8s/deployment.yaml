@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+  namespace: demo-app
+  labels:
+    app: demo-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: demo-app
+  template:
+    metadata:
+      labels:
+        app: demo-app
+      annotations:
+        # Picked up by the kube-prometheus-stack Prometheus instance
+        # when podMonitorSelectorNilUsesHelmValues is left at its
+        # default — see monitoring/prometheus-values.yaml for the
+        # ServiceMonitor-based alternative used in this project.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: demo-app
+          # Replaced by the pipeline at deploy time:
+          #   sed -i "s#__IMAGE__#${ACR_LOGIN_SERVER}/demo-app:${BUILD_ID}#" k8s/deployment.yaml
+          image: __IMAGE__
+          ports:
+            - containerPort: 8080
+              name: http
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            failureThreshold: 3
+      restartPolicy: Always

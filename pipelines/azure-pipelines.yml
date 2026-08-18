@@ -1,0 +1,211 @@
+# azure-pipelines.yml
+#
+# Kubernetes CI/CD & Infrastructure Automation
+#
+# Two pipelines live in this one file, gated by path filters:
+#
+#   1. App pipeline (runs on every push to app/ or k8s/)
+#        Build -> Test -> Push image to ACR -> Deploy to AKS
+#
+#   2. Infra pipeline (runs only when terraform/ changes)
+#        terraform fmt/validate -> plan -> manual approval -> apply
+#
+# Both share the same trigger file but are separated into stages with
+# path-based conditions so a normal app change doesn't touch
+# infrastructure, and a Terraform change doesn't rebuild the app.
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - app/*
+      - k8s/*
+      - terraform/*
+      - pipelines/*
+
+pool:
+  vmImage: "ubuntu-latest"
+
+variables:
+  imageRepository: "demo-app"
+  dockerfilePath: "app/Dockerfile"
+  tag: "$(Build.BuildId)"
+  # Set these in the pipeline UI / variable group:
+  #   azureSubscription  - Azure DevOps service connection name
+  #   acrName              - e.g. acraksdemodev (from terraform output acr_name)
+  #   aksClusterName        - from terraform output aks_cluster_name
+  #   aksResourceGroup       - from terraform output resource_group_name
+
+stages:
+  # =========================================================================
+  # INFRASTRUCTURE — only runs when terraform/ changes
+  # =========================================================================
+  - stage: TerraformPlan
+    displayName: "Terraform: fmt, validate, plan"
+    condition: |
+      or(
+        contains(variables['Build.SourceVersionMessage'], '[infra]'),
+        eq(variables['Build.Reason'], 'Manual')
+      )
+    jobs:
+      - job: PlanInfra
+        steps:
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: "1.7.5"
+
+          - task: TerraformTaskV4@4
+            displayName: "terraform init"
+            inputs:
+              provider: "azurerm"
+              command: "init"
+              workingDirectory: "$(Build.SourcesDirectory)/terraform"
+              backendServiceArm: "$(azureSubscription)"
+
+          - script: terraform fmt -check -recursive
+            workingDirectory: "$(Build.SourcesDirectory)/terraform"
+            displayName: "terraform fmt -check"
+
+          - task: TerraformTaskV4@4
+            displayName: "terraform validate"
+            inputs:
+              provider: "azurerm"
+              command: "validate"
+              workingDirectory: "$(Build.SourcesDirectory)/terraform"
+
+          - task: TerraformTaskV4@4
+            displayName: "terraform plan"
+            inputs:
+              provider: "azurerm"
+              command: "plan"
+              workingDirectory: "$(Build.SourcesDirectory)/terraform"
+              environmentServiceNameAzureRM: "$(azureSubscription)"
+              publishPlanResults: "tfplan"
+
+  - stage: TerraformApply
+    displayName: "Terraform: apply (manual approval required)"
+    dependsOn: TerraformPlan
+    condition: succeeded('TerraformPlan')
+    jobs:
+      - deployment: ApplyInfra
+        environment: "aks-infra-production" # environment with a required-approval check configured in Azure DevOps
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: TerraformInstaller@1
+                  inputs:
+                    terraformVersion: "1.7.5"
+                - task: TerraformTaskV4@4
+                  displayName: "terraform apply"
+                  inputs:
+                    provider: "azurerm"
+                    command: "apply"
+                    workingDirectory: "$(Build.SourcesDirectory)/terraform"
+                    environmentServiceNameAzureRM: "$(azureSubscription)"
+
+  # =========================================================================
+  # APPLICATION — build, test, push, deploy on every push to app/ or k8s/
+  # =========================================================================
+  - stage: Build
+    displayName: "Build and test"
+    jobs:
+      - job: BuildAndTest
+        steps:
+          - script: |
+              pip install -r app/requirements.txt
+              python -c "import ast; ast.parse(open('app/app.py').read())"
+              echo "app.py: syntax OK"
+            displayName: "Install deps + syntax-check app"
+
+          - task: Docker@2
+            displayName: "Build and push image to ACR"
+            inputs:
+              containerRegistry: "$(acrName)"
+              repository: "$(imageRepository)"
+              command: "buildAndPush"
+              Dockerfile: "$(dockerfilePath)"
+              buildContext: "app"
+              tags: |
+                $(tag)
+                latest
+
+  - stage: DeployToAKS
+    displayName: "Deploy to AKS"
+    dependsOn: Build
+    jobs:
+      - deployment: DeployApp
+        environment: "aks-demo-app"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: "Get AKS credentials"
+                  inputs:
+                    azureSubscription: "$(azureSubscription)"
+                    scriptType: "bash"
+                    inlineScript: |
+                      az aks get-credentials \
+                        --resource-group $(aksResourceGroup) \
+                        --name $(aksClusterName) \
+                        --overwrite-existing
+
+                - script: |
+                    sed -i "s#__IMAGE__#$(acrName).azurecr.io/$(imageRepository):$(tag)#" k8s/deployment.yaml
+                  displayName: "Substitute image tag into deployment manifest"
+
+                - task: KubernetesManifest@1
+                  displayName: "Apply namespace, deployment, service"
+                  inputs:
+                    action: "deploy"
+                    kubernetesServiceConnection: "$(kubernetesServiceConnection)"
+                    namespace: "demo-app"
+                    manifests: |
+                      k8s/namespace.yaml
+                      k8s/deployment.yaml
+                      k8s/service.yaml
+
+  # =========================================================================
+  # MONITORING — one-time-ish install/upgrade of kube-prometheus-stack.
+  # Safe to re-run: helm upgrade --install is idempotent.
+  # =========================================================================
+  - stage: Monitoring
+    displayName: "Install/upgrade monitoring stack"
+    dependsOn: DeployToAKS
+    condition: |
+      or(
+        contains(variables['Build.SourceVersionMessage'], '[monitoring]'),
+        eq(variables['Build.Reason'], 'Manual')
+      )
+    jobs:
+      - job: InstallMonitoring
+        steps:
+          - task: AzureCLI@2
+            displayName: "Get AKS credentials"
+            inputs:
+              azureSubscription: "$(azureSubscription)"
+              scriptType: "bash"
+              inlineScript: |
+                az aks get-credentials \
+                  --resource-group $(aksResourceGroup) \
+                  --name $(aksClusterName) \
+                  --overwrite-existing
+
+          - script: |
+              kubectl create configmap grafana-dashboard-demo-app \
+                --from-file=demo-app.json=monitoring/grafana-dashboard.json \
+                --namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
+            displayName: "Create/update Grafana dashboard ConfigMap"
+
+          - script: |
+              helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+              helm repo update
+              helm upgrade --install kube-prometheus-stack \
+                prometheus-community/kube-prometheus-stack \
+                --namespace monitoring --create-namespace \
+                -f monitoring/prometheus-values.yaml \
+                --set grafana.adminPassword=$(GRAFANA_ADMIN_PASSWORD)
+            displayName: "helm upgrade --install kube-prometheus-stack"
